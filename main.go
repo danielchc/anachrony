@@ -9,6 +9,9 @@ import (
 	"os"
 	"os/signal"
 	"time"
+	"bufio"
+	"github.com/docker/docker/api/types/container"
+
 
 	"chenel.xyz/anachrony/internal/db"
 	"chenel.xyz/anachrony/internal/docker"
@@ -47,6 +50,49 @@ type ScheduleRequest struct {
 	Cron string `json:"cron"`
 }
 
+
+func RunJob(dockerClient *client.Client, ctx context.Context, imageName string) (string, error) {
+
+	containerId, err := docker.RunContainer(dockerClient, ctx, imageName)
+
+	if err != nil {
+		return "", err
+	}
+
+	log.Printf("Container %s started, setting up log streaming...", containerId)
+	go func() {
+		log.Printf("Waiting for container %s to exit and streaming logs...", containerId)
+		logs, err := dockerClient.ContainerLogs(ctx, containerId, container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true})
+		if err != nil {
+			log.Printf("Failed to get logs for container %s: %v", containerId, err)
+		} else {
+			go func() {
+				defer logs.Close()
+				scanner := bufio.NewScanner(logs)
+				for scanner.Scan() {
+					log.Printf("container %s: %s", containerId, scanner.Text())
+				}
+				if err := scanner.Err(); err != nil {
+					log.Printf("Error reading logs for container %s: %v", containerId, err)
+				}
+			}()
+		}
+		statusCh, errCh := dockerClient.ContainerWait(ctx, containerId, "")
+		select {
+		case err := <-errCh:
+			if err != nil {
+				log.Printf("Error while waiting for container %s: %v", containerId, err)
+			}
+		case status := <-statusCh:
+			log.Printf("Container %s exited with status code: %d", containerId, status.StatusCode)
+		}
+	}()
+
+	return containerId, nil
+
+}
+
+
 func main() {
 	ctx := context.Background()
 
@@ -74,16 +120,19 @@ func main() {
 	})
 
 	mux.HandleFunc("/run", func(w http.ResponseWriter, r *http.Request) {
-
-		containerId, err := docker.RunContainer(dockerCli, ctx, "nginx:latest")
+		
+		containerId, err := RunJob(dockerCli, ctx, "alpino:latest")
 
 		if err != nil {
+			log.Printf("Failed to run container: %v", err)
 			http.Error(w, "Failed to run container", http.StatusInternalServerError)
 			return
 		}
 
+		log.Printf("Container started with ID: %s", containerId)
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(fmt.Sprintf("Container started with ID: %s", containerId)))
+		return
 	})
 
 	mux.HandleFunc("/schedule", func(w http.ResponseWriter, r *http.Request) {
@@ -109,13 +158,12 @@ func main() {
 
 		err := sched.AddSchedule(req.Name, req.Cron, func() {
 			log.Printf("Executing scheduled task: %s", req.Name)
-			// Example: triggering the docker container
-			containerId, err := docker.RunContainer(dockerCli, ctx, "nginx:latest")
+			containerId, err := RunJob(dockerCli, ctx, "alpino:latest")
 			if err != nil {
 				log.Printf("Failed to run container: %v", err)
 				return
 			}
-			log.Printf("Container started with ID: %s", containerId)
+			log.Printf("Scheduled task started with ID: %s", containerId)
 		})
 
 		db.Create(&dto.Schedule{
@@ -132,7 +180,7 @@ func main() {
 		w.Write([]byte(fmt.Sprintf("Task '%s' scheduled with cron '%s'", req.Name, req.Cron)))
 	})
 
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/build", func(w http.ResponseWriter, r *http.Request) {
 		buildContext, err := docker.TarDirectory("test")
 		if err != nil {
 			http.Error(w, "Failed to create build context", http.StatusInternalServerError)
@@ -140,7 +188,7 @@ func main() {
 		}
 		defer buildContext.Close()
 
-		if err := docker.BuildImage(dockerCli, ctx, buildContext, "myapp1:latest"); err != nil {
+		if err := docker.BuildImage(dockerCli, ctx, buildContext, "alpino:latest"); err != nil {
 			http.Error(w, "Failed to build image", http.StatusInternalServerError)
 			return
 		}
@@ -156,7 +204,6 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// Graceful shutdown
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)
 
